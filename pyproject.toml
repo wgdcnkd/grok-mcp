@@ -25,7 +25,7 @@ dev = []
 grok-mcp = "grok_mcp:main_entry"
 
 [project.urls]
-Homepage = "https://github.com/<you>/grok-mcp"
+Homepage = "https://github.com/wgdcnkd/grok-mcp"
 
 [tool.setuptools]
 py-modules = ["grok_mcp"]
