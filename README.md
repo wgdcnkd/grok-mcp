@@ -2,6 +2,11 @@
 
 **Give your coding agent Grok 4.7 — with realtime web and X search, and a receipt for every call.**
 
+[![ci](https://github.com/wgdcnkd/grok-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/wgdcnkd/grok-mcp/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
+[![deps](https://img.shields.io/badge/dependencies-0-brightgreen)](grok_mcp.py)
+
 `grok-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server that exposes xAI's
 Grok 4.7 (Responses API, server-side `web_search` + `x_search`) to any MCP-capable agent:
 Claude Code, Cursor, Codex, Zed, or your own client.
@@ -29,7 +34,7 @@ Sources:
 Get a key at [console.x.ai](https://console.x.ai), then:
 
 ```bash
-git clone https://github.com/<you>/grok-mcp && cd grok-mcp
+git clone https://github.com/wgdcnkd/grok-mcp && cd grok-mcp
 export XAI_API_KEY=xai-...
 python3 grok_mcp.py            # speaks MCP over stdio
 ```
