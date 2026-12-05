@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grok-mcp"
+version = "0.1.0"
+description = "Grok 4.7 realtime web/X search + reasoning as MCP tools, with per-call cost reporting. Zero dependencies."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["mcp", "model-context-protocol", "grok", "xai", "llm", "agents", "search"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = []
+
+[project.scripts]
+grok-mcp = "grok_mcp:main_entry"
+
+[project.urls]
+Homepage = "https://github.com/<you>/grok-mcp"
+
+[tool.setuptools]
+py-modules = ["grok_mcp"]
