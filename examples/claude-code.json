@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "grok": {
+      "command": "python3",
+      "args": ["/absolute/path/to/grok_mcp.py"],
+      "env": {
+        "XAI_API_KEY": "${XAI_API_KEY}",
+        "GROK_MODEL": "grok-4.7",
+        "GROK_THINKING": "low"
+      }
+    }
+  }
+}
