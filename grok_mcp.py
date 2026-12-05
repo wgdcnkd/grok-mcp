@@ -290,7 +290,7 @@ def render(resp: dict[str, Any], label: str) -> str:
 
     answer = "\n\n".join(t.strip() for t in texts if t.strip()).strip()
     if not answer:
-        answer = "(Grok returned no text. Raw response id: %s)" % resp.get("id", "?")
+        answer = f"(Grok returned no text. Raw response id: {resp.get('id', '?')})"
 
     usage = resp.get("usage") or {}
     ticks = usage.get("cost_in_usd_ticks")
@@ -588,7 +588,7 @@ def handle(msg: dict[str, Any]) -> dict[str, Any] | None:
         except GrokError as exc:
             text = f"{exc}" + (f"\n\nHint: {exc.hint}" if exc.hint else "")
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        except Exception as exc:  # never crash the server on a tool bug
+        except Exception as exc:  # noqa: BLE001 - a tool bug must never kill the server
             log(f"unexpected error in {name}: {exc!r}")
             return _result(msg_id, {
                 "content": [{"type": "text", "text": f"Internal error in {name}: {exc}"}],
@@ -625,7 +625,7 @@ def serve() -> int:
             continue
         try:
             response = handle(msg)
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:  # noqa: BLE001 - pragma: no cover - defensive
             log(f"handler crashed: {exc!r}")
             response = _error(msg.get("id"), -32603, f"Internal error: {exc}")
         if response is not None:
