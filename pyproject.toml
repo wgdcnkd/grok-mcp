@@ -24,6 +24,16 @@ dev = []
 [project.scripts]
 grok-mcp = "grok_mcp:main_entry"
 
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+# Pinned explicitly so a change in ruff's defaults never turns CI red overnight.
+select = ["E4", "E7", "E9", "F", "UP", "B"]
+# The stdio loop deliberately catches broad exceptions: one bad tool call must not
+# kill the agent's session. See handle()/serve().
+ignore = ["BLE001"]
+
 [project.urls]
 Homepage = "https://github.com/wgdcnkd/grok-mcp"
 
