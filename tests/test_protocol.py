@@ -8,7 +8,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,16 +40,22 @@ class Server:
         self.proc.stdin.write(payload + "\n")
         self.proc.stdin.flush()
 
-    def request(self, method, params=None):
+    def request(self, method, params=None, collect=None):
+        """Send a request and return its response, stashing interim notifications in `collect`."""
         self._id += 1
         msg = {"jsonrpc": "2.0", "id": self._id, "method": method}
         if params is not None:
             msg["params"] = params
         self.send_raw(json.dumps(msg))
-        line = self.proc.stdout.readline()
-        if not line:
-            raise AssertionError(f"server closed stdout while handling {method}")
-        return json.loads(line)
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise AssertionError(f"server closed stdout while handling {method}")
+            payload = json.loads(line)
+            if payload.get("id") == self._id:
+                return payload
+            if collect is not None:
+                collect.append(payload)
 
     def notify(self, method, params=None):
         msg = {"jsonrpc": "2.0", "method": method}
@@ -94,7 +102,7 @@ class TestProtocol(unittest.TestCase):
     def test_tools_list(self):
         tools = self.s.request("tools/list")["result"]["tools"]
         names = {t["name"] for t in tools}
-        self.assertEqual(names, {"grok_search", "grok_ask", "grok_doctor"})
+        self.assertEqual(names, {"grok_search", "grok_ask", "grok_collections", "grok_doctor"})
         for tool in tools:
             self.assertIn("description", tool)
             schema = tool["inputSchema"]
@@ -178,10 +186,50 @@ class TestProtocol(unittest.TestCase):
         resp = json.loads(self.s.proc.stdout.readline())
         self.assertEqual(resp["error"]["code"], -32700)
 
+    def test_collections_rag(self):
+        resp = self.s.request("tools/call", {
+            "name": "grok_collections",
+            "arguments": {"query": "what does the contract say about termination",
+                          "collection_ids": ["collection_abc123"], "max_results": 5},
+        })
+        text = resp["result"]["content"][0]["text"]
+        self.assertIn("file_search", text)
+        self.assertIn("grok_collections ·", text)
+
+    def test_collections_needs_ids(self):
+        resp = self.s.request("tools/call", {
+            "name": "grok_collections", "arguments": {"query": "anything"},
+        })
+        result = resp["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("GROK_COLLECTION_IDS", result["content"][0]["text"])
+
+    def test_progress_notifications(self):
+        notes = []
+        resp = self.s.request("tools/call", {
+            "name": "grok_search",
+            "arguments": {"query": "progress please", "sources": ["web"]},
+            "_meta": {"progressToken": "tok-1"},
+        }, collect=notes)
+        self.assertFalse(resp["result"]["isError"])
+        progress_notes = [n for n in notes if n.get("method") == "notifications/progress"]
+        self.assertTrue(progress_notes, f"expected progress notifications, got {notes}")
+        self.assertEqual(progress_notes[0]["params"]["progressToken"], "tok-1")
+        self.assertGreaterEqual(progress_notes[-1]["params"]["progress"], 1)
+
+    def test_no_progress_without_token(self):
+        notes = []
+        self.s.request("tools/call", {
+            "name": "grok_search", "arguments": {"query": "quiet", "sources": ["web"]},
+        }, collect=notes)
+        self.assertEqual([n for n in notes if n.get("method") == "notifications/progress"], [])
+
     def test_doctor(self):
         text = self.s.request("tools/call", {"name": "grok_doctor", "arguments": {}})["result"]["content"][0]["text"]
         self.assertIn("grok-mcp v", text)
         self.assertIn("mock mode:       ON", text)
+        self.assertIn("streaming:", text)
+        self.assertIn("collections:", text)
 
 
 class TestCache(unittest.TestCase):
@@ -210,6 +258,106 @@ class TestCache(unittest.TestCase):
             for stream in (proc.stdout, proc.stderr):
                 if not stream.closed:
                     stream.close()
+
+
+class FakeSSE(BaseHTTPRequestHandler):
+    """Pretends to be /v1/responses with stream=true."""
+
+    protocol_version = "HTTP/1.1"
+    response_object = {
+        "id": "resp_streamed",
+        "object": "response",
+        "model": "grok-4.7",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": "streamed answer with citations",
+                "annotations": [{"type": "url_citation",
+                                 "url": "https://example.com/streamed",
+                                 "title": "Streamed source"}],
+            }],
+        }],
+        "usage": {"input_tokens": 11, "output_tokens": 7,
+                  "num_sources_used": 1, "cost_in_usd_ticks": 5_000_000},
+    }
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        assert body.get("stream") is True, "server should ask for a stream"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for i in range(3):
+            event = {"type": "response.output_text.delta", "delta": f"chunk{i}"}
+            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+            self.wfile.flush()
+        done = {"type": "response.completed", "response": self.response_object}
+        self.wfile.write(f"data: {json.dumps(done)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+    def log_message(self, *args):
+        pass
+
+
+class TestStreaming(unittest.TestCase):
+    def test_sse_streaming_and_progress(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeSSE)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        env = dict(os.environ)
+        env.update({
+            "GROK_MCP_MOCK": "0",
+            "GROK_MCP_QUIET": "1",
+            "XAI_API_KEY": "xai-fake-key-for-tests",
+            "GROK_API_BASE": f"http://127.0.0.1:{port}/v1/responses",
+            "GROK_MCP_NO_CACHE": "1",
+            "GROK_MCP_CACHE_DIR": tempfile.mkdtemp(prefix="grok-mcp-stream-"),
+        })
+        proc = subprocess.Popen([sys.executable, str(SERVER)], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        try:
+            def rpc(msg):
+                proc.stdin.write(json.dumps(msg) + "\n")
+                proc.stdin.flush()
+                notes = []
+                while True:
+                    payload = json.loads(proc.stdout.readline())
+                    if payload.get("id") == msg["id"]:
+                        return payload, notes
+                    notes.append(payload)
+
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                         "params": {"protocolVersion": "2025-06-18"}}) + "\n")
+            proc.stdin.flush()
+            proc.stdout.readline()
+
+            resp, notes = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "grok_search",
+                "arguments": {"query": "stream me", "sources": ["web"]},
+                "_meta": {"progressToken": "tok-sse"},
+            }})
+            text = resp["result"]["content"][0]["text"]
+            self.assertIn("streamed answer with citations", text)
+            self.assertIn("https://example.com/streamed", text)
+            self.assertIn("$0.0005", text)
+            progress = [n for n in notes if n.get("method") == "notifications/progress"]
+            self.assertGreaterEqual(len(progress), 2)
+            self.assertTrue(all(p["params"]["progressToken"] == "tok-sse" for p in progress))
+        finally:
+            if not proc.stdin.closed:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+            for stream in (proc.stdout, proc.stderr):
+                if not stream.closed:
+                    stream.close()
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

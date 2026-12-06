@@ -16,6 +16,8 @@ Environment:
     GROK_API_BASE        default "https://api.x.ai/v1/responses"
     GROK_TIMEOUT         seconds per HTTP call, default 180
     GROK_THINKING        low | medium | high  (default low)
+    GROK_COLLECTION_IDS  comma-separated default collection ids for grok_collections
+    GROK_MCP_STREAM      "0" -> disable SSE streaming + progress notifications
     GROK_MCP_MOCK        "1" -> never touch the network, return canned data
     GROK_MCP_NO_CACHE    "1" -> disable the local response cache
     GROK_MCP_CACHE_TTL   cache TTL in seconds, default 900
@@ -36,13 +38,15 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 SERVER_NAME = "grok-mcp"
 DEFAULT_MODEL = os.environ.get("GROK_MODEL", "grok-4.7")
 DEFAULT_API_BASE = os.environ.get("GROK_API_BASE", "https://api.x.ai/v1/responses")
 PROTOCOL_VERSION = "2025-06-18"
 MAX_QUERY_CHARS = 8_000
+MAX_COLLECTIONS = 10
+PROGRESS_MIN_INTERVAL = 0.5  # seconds between progress notifications
 
 TICKS_PER_USD = 10_000_000_000  # xAI: usage.cost_in_usd_ticks is 1e10 per dollar
 
@@ -182,8 +186,54 @@ def _mock_response(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def call_grok(payload: dict[str, Any]) -> dict[str, Any]:
-    """POST /v1/responses with retries on 429/5xx. Returns the raw JSON body."""
+def _stream_call(payload: dict[str, Any], key: str, timeout: float,
+                 on_progress: Any) -> dict[str, Any]:
+    """POST with stream=true, parse SSE, and return the final response object."""
+    body = json.dumps(dict(payload, stream=True)).encode()
+    req = urllib.request.Request(
+        DEFAULT_API_BASE, data=body, method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+            "Accept": "text/event-stream",
+            "User-Agent": f"{SERVER_NAME}/{__version__}",
+        },
+    )
+    chunks = 0
+    final: dict[str, Any] | None = None
+    with urllib.request.urlopen(req, timeout=timeout) as fh:
+        for raw in fh:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line or line.startswith(":"):
+                continue
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                event = json.loads(data)
+            except ValueError:
+                continue
+            etype = event.get("type") or event.get("event")
+            if etype == "response.output_text.delta":
+                chunks += 1
+                if on_progress:
+                    on_progress(chunks, "streaming")
+            elif etype in ("response.completed", "response.done"):
+                final = event.get("response") or event
+    if not final:
+        raise GrokError("stream closed without a completed response")
+    final["_cached"] = False
+    return final
+
+
+def call_grok(payload: dict[str, Any], on_progress: Any = None) -> dict[str, Any]:
+    """POST /v1/responses with retries on 429/5xx. Returns the raw JSON body.
+
+    `on_progress(chunks, message)` is called while streaming, so the MCP client sees
+    progress instead of a dead session during long searches.
+    """
     cached = cache_get(payload)
     if cached is not None:
         return cached
@@ -191,6 +241,9 @@ def call_grok(payload: dict[str, Any]) -> dict[str, Any]:
     if os.environ.get("GROK_MCP_MOCK") == "1":
         resp = _mock_response(payload)
         resp["_cached"] = False
+        if on_progress:
+            on_progress(1, "mock search")
+            on_progress(2, "mock done")
         cache_put(payload, resp)  # mock responses are cached too, so tests can prove the path
         return resp
 
@@ -203,6 +256,17 @@ def call_grok(payload: dict[str, Any]) -> dict[str, Any]:
 
     body = json.dumps(payload).encode()
     timeout = float(os.environ.get("GROK_TIMEOUT", "180"))
+
+    if on_progress and os.environ.get("GROK_MCP_STREAM") != "0":
+        try:
+            resp = _stream_call(payload, key, timeout, on_progress)
+            cache_put(payload, resp)
+            return resp
+        except GrokError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - streaming is best-effort, fall back
+            log(f"streaming failed ({exc!r}); falling back to a plain request")
+
     last: dict[str, Any] | None = None
 
     for attempt in range(3):
@@ -283,8 +347,16 @@ def render(resp: dict[str, Any], label: str) -> str:
             if part.get("type") in ("output_text", "text") and part.get("text"):
                 texts.append(part["text"])
             for ann in part.get("annotations") or []:
-                url = ann.get("url") if isinstance(ann, dict) else None
-                if url and url not in seen:
+                if not isinstance(ann, dict):
+                    continue
+                kind = ann.get("type") or ""
+                url = ann.get("url")
+                if kind == "file_citation" or (not url and ann.get("file_id")):
+                    name = ann.get("filename") or ann.get("title") or ann.get("file_id") or "document"
+                    if name not in seen:
+                        seen.add(name)
+                        cites.append({"url": ann.get("file_id") or "", "title": f"{name} (collection)"})
+                elif url and url not in seen:
                     seen.add(url)
                     cites.append({"url": url, "title": ann.get("title") or url})
 
@@ -339,7 +411,7 @@ def _thinking(args: dict[str, Any]) -> str:
     return level
 
 
-def tool_grok_search(args: dict[str, Any]) -> str:
+def tool_grok_search(args: dict[str, Any], progress: Any = None) -> str:
     query = (args.get("query") or "").strip()
     if not query:
         raise GrokError("`query` is required")
@@ -389,10 +461,10 @@ def tool_grok_search(args: dict[str, Any]) -> str:
         "reasoning": {"effort": _thinking(args)},
         "store": False,
     }
-    return render(call_grok(payload), "grok_search")
+    return render(call_grok(payload, progress), "grok_search")
 
 
-def tool_grok_ask(args: dict[str, Any]) -> str:
+def tool_grok_ask(args: dict[str, Any], progress: Any = None) -> str:
     prompt = (args.get("prompt") or "").strip()
     if not prompt:
         raise GrokError("`prompt` is required")
@@ -413,10 +485,48 @@ def tool_grok_ask(args: dict[str, Any]) -> str:
             payload["max_output_tokens"] = max(16, int(args["max_output_tokens"]))
         except (TypeError, ValueError):
             raise GrokError("`max_output_tokens` must be an integer") from None
-    return render(call_grok(payload), "grok_ask")
+    return render(call_grok(payload, progress), "grok_ask")
 
 
-def tool_grok_doctor(_args: dict[str, Any]) -> str:
+def tool_grok_collections(args: dict[str, Any], progress: Any = None) -> str:
+    query = (args.get("query") or "").strip()
+    if not query:
+        raise GrokError("`query` is required")
+    if len(query) > MAX_QUERY_CHARS:
+        raise GrokError(f"`query` is too long ({len(query)} chars, max {MAX_QUERY_CHARS})")
+
+    ids = _as_list(args.get("collection_ids"), MAX_COLLECTIONS, "collection_ids")
+    if not ids:
+        ids = [c.strip() for c in (os.environ.get("GROK_COLLECTION_IDS") or "").split(",") if c.strip()]
+    if not ids:
+        raise GrokError(
+            "no collections given",
+            "Pass `collection_ids`, or set GROK_COLLECTION_IDS. Create and fill a collection at "
+            "https://console.x.ai (Console -> Collections), then copy its id (collection_...).",
+        )
+
+    try:
+        max_results = int(args.get("max_results") or 10)
+    except (TypeError, ValueError):
+        raise GrokError("`max_results` must be an integer") from None
+    if not 1 <= max_results <= 50:
+        raise GrokError("`max_results` must be between 1 and 50")
+
+    payload: dict[str, Any] = {
+        "model": DEFAULT_MODEL,
+        "input": [{"role": "user", "content": query}],
+        "tools": [{
+            "type": "file_search",
+            "vector_store_ids": ids,
+            "max_num_results": max_results,
+        }],
+        "reasoning": {"effort": _thinking(args)},
+        "store": False,
+    }
+    return render(call_grok(payload, progress), "grok_collections")
+
+
+def tool_grok_doctor(_args: dict[str, Any], progress: Any = None) -> str:
     key = api_key()
     lines = [
         f"{SERVER_NAME} v{__version__}",
@@ -426,6 +536,8 @@ def tool_grok_doctor(_args: dict[str, Any]) -> str:
         f"thinking:        {os.environ.get('GROK_THINKING', 'low')}",
         f"timeout:         {os.environ.get('GROK_TIMEOUT', '180')}s",
         f"cache:           {'enabled' if cache_enabled() else 'disabled'} ({cache_dir()}, ttl {cache_ttl()}s)",
+        f"streaming:       {'off' if os.environ.get('GROK_MCP_STREAM') == '0' else 'on (SSE + progress)'}",
+        f"collections:     {len([c for c in (os.environ.get('GROK_COLLECTION_IDS') or '').split(',') if c.strip()])} default id(s) in GROK_COLLECTION_IDS",
         f"mock mode:       {'ON' if os.environ.get('GROK_MCP_MOCK') == '1' else 'off'}",
         f"python:          {sys.version.split()[0]}",
     ]
@@ -513,6 +625,37 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "grok_collections",
+        "description": (
+            "Answer a question from your own document collections (RAG): PDFs, contracts, reports, "
+            "internal docs uploaded to xAI Collections. Grok retrieves the relevant passages and "
+            "answers with per-document citations. Use this instead of grok_search when the answer "
+            "lives in private documents rather than on the public web."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "The question to answer from the documents."},
+                "collection_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Collections to search (collection_...). Defaults to GROK_COLLECTION_IDS.",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Max retrieved chunks, 1-50. Default 10.",
+                },
+                "thinking": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"],
+                    "description": "Reasoning effort. Default 'low'.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "grok_doctor",
         "description": "Report this server's configuration (model, key presence, cache, mock mode). Useful when a call fails.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -522,6 +665,7 @@ TOOLS: list[dict[str, Any]] = [
 TOOL_FUNCS = {
     "grok_search": tool_grok_search,
     "grok_ask": tool_grok_ask,
+    "grok_collections": tool_grok_collections,
     "grok_doctor": tool_grok_doctor,
 }
 
@@ -559,7 +703,8 @@ def handle(msg: dict[str, Any]) -> dict[str, Any] | None:
             "serverInfo": {"name": SERVER_NAME, "version": __version__},
             "instructions": (
                 "Grok 4.7 with realtime Web Search and X Search. Prefer grok_search for anything "
-                "time-sensitive; use grok_ask for pure reasoning. Every reply ends with the call cost."
+                "time-sensitive; use grok_collections for private documents and grok_ask for pure reasoning. "
+                "Every reply ends with the call cost."
             ),
         })
 
@@ -572,6 +717,20 @@ def handle(msg: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") or {}
+        token = (params.get("_meta") or {}).get("progressToken")
+        progress = None
+        if token is not None:
+            emit_state = {"last": 0.0}
+
+            def progress(done: int, message: str | None = None) -> None:  # noqa: B023
+                now = time.time()
+                if message is None and now - emit_state["last"] < PROGRESS_MIN_INTERVAL:
+                    return
+                emit_state["last"] = now
+                payload = {"progressToken": token, "progress": done}
+                if message:
+                    payload["message"] = message
+                emit({"jsonrpc": "2.0", "method": "notifications/progress", "params": payload})
         if not isinstance(args, dict):
             return _result(msg_id, {
                 "content": [{"type": "text", "text": "`arguments` must be a JSON object."}],
@@ -584,7 +743,7 @@ def handle(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "isError": True,
             })
         try:
-            text = func(args)
+            text = func(args, progress)
         except GrokError as exc:
             text = f"{exc}" + (f"\n\nHint: {exc.hint}" if exc.hint else "")
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})

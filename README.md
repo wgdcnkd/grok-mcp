@@ -15,6 +15,8 @@ Claude Code, Cursor, Codex, Zed, or your own client.
 - **Realtime.** Your agent's knowledge stops at its cutoff; Grok's `x_search` does not. Ask what broke, what shipped, or what people are actually saying on X right now.
 - **Cost-transparent.** Every reply ends with `— grok_search · grok-4.7 · $0.002 · 1,284 in / 412 out tok · 6 sources`. Tool calls are billed per fetched post, so know what you spent.
 - **Cache-first.** Identical requests inside `GROK_MCP_CACHE_TTL` (15 min) never hit the API twice.
+- **Never a dead session.** Long searches stream over SSE and push `notifications/progress` to the
+  client, so a 60-second X search shows movement instead of a spinner.
 
 ```
 MOCK RESPONSE
@@ -74,6 +76,7 @@ stdin/stdout. Protocol version `2025-06-18` is negotiated from the client's `ini
 | Tool | What it does | When to use it |
 |---|---|---|
 | `grok_search` | Grok 4.7 + `web_search` + `x_search` | Anything after the agent's cutoff: releases, incidents, prices, community reaction |
+| `grok_collections` | Grok 4.7 + `file_search` over your xAI Collections | Answers that live in private documents: contracts, reports, internal docs (RAG) |
 | `grok_ask` | Grok 4.7, no tools | Reasoning, code review, writing, a second opinion from another model family — cheaper |
 | `grok_doctor` | Config diagnostics | A call failed and you want to know why |
 
@@ -89,6 +92,18 @@ stdin/stdout. Protocol version `2025-06-18` is negotiated from the client's `ini
 | `domains` | string[] | Restrict web browsing to ≤5 domains, e.g. `["github.com"]` |
 | `thinking` | `low` \| `medium` \| `high` | Reasoning effort, default `low` |
 
+`grok_collections` arguments:
+
+| Argument | Type | Notes |
+|---|---|---|
+| `query` | string (**required**) | The question to answer from the documents |
+| `collection_ids` | string[] | `collection_...` ids; defaults to `GROK_COLLECTION_IDS` |
+| `max_results` | integer | Retrieved chunks, 1–50, default 10 |
+| `thinking` | `low` \| `medium` \| `high` | Reasoning effort, default `low` |
+
+Create and fill a collection at [console.x.ai](https://console.x.ai) → Collections, then copy its id.
+Answers come back with per-document citations.
+
 ## Configuration
 
 | Env var | Default | Meaning |
@@ -98,6 +113,8 @@ stdin/stdout. Protocol version `2025-06-18` is negotiated from the client's `ini
 | `GROK_API_BASE` | `https://api.x.ai/v1/responses` | Also point at `https://us.api.x.ai/v1/responses` for US-only inference |
 | `GROK_TIMEOUT` | `180` | Seconds per HTTP request |
 | `GROK_THINKING` | `low` | Default reasoning effort |
+| `GROK_COLLECTION_IDS` | — | Comma-separated default collections for `grok_collections` |
+| `GROK_MCP_STREAM` | — | `0` = disable SSE streaming and progress notifications |
 | `GROK_MCP_MOCK` | — | `1` = never touch the network |
 | `GROK_MCP_NO_CACHE` | — | `1` = disable the response cache |
 | `GROK_MCP_CACHE_TTL` | `900` | Cache TTL in seconds |
@@ -106,7 +123,7 @@ stdin/stdout. Protocol version `2025-06-18` is negotiated from the client's `ini
 ## What it costs
 
 You pay xAI per token **plus** per tool invocation ([pricing](https://docs.grok.com/developers/pricing)):
-Web Search is $5 / 1k calls, X Search $5 / 1k posts and $10 / 1k profiles fetched, on top of
+Web Search is $5 / 1k calls, X Search $5 / 1k posts and $10 / 1k profiles fetched, Collections Search $2.50 / 1k calls, on top of
 `grok-4.7` tokens ($2 in / $6 out per 1M). Because X Search bills per post returned, a vague query
 is more expensive than a narrow one — which is why `only_from`, `domains` and the date window exist,
 and why every reply reports the exact cost (`usage.cost_in_usd_ticks`).
@@ -122,29 +139,37 @@ Typical call in the wild: **$0.002–$0.01**.
 - **Tool errors are results, not crashes**: a bad argument returns `isError: true` with a hint, so
   the agent can self-correct instead of losing the whole session.
 - **Retries** with backoff on 429/5xx, honouring the server's error text.
+- **Progress, not a spinner.** MCP lets a tool call report progress through a `progressToken` the
+  client passes in `_meta`. We stream the Responses API, translate SSE deltas into throttled
+  `notifications/progress` frames (max 2/s), and fall back to a plain request if the proxy in front
+  of you buffers SSE.
 - **Prompt cache friendly**: `store: false` (xAI stores responses 30 days by default), and results
   are cached locally, so repeated agent loops do not re-pay for the same search.
 
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v   # 15 tests, no API key needed
+python3 -m unittest discover -s tests -v   # 20 tests, no API key needed
 ```
 
 Covers the handshake, tool schemas, argument validation (bad dates, 21 handles, conflicting handle
-filters), citation + cost rendering, unknown tools/methods, parse errors, and the cache path.
+filters, missing collection ids), citation + cost rendering, unknown tools/methods, parse errors, the
+cache path, and — most importantly — a real end-to-end SSE test: a fake `/v1/responses` server streams
+deltas, and the suite asserts that both the rendered answer and the `notifications/progress` frames
+come out the other end.
 
 ## Limitations / roadmap
 
 - [ ] `from_date` / `to_date` reach `x_search` only (the web tool takes no date bounds) — for web-only
       date windows the window is also stated in the prompt.
-- [ ] Streaming (`text/event-stream`) is not exposed; MCP progress notifications would map onto it.
-- [ ] No `collections_search` / RAG yet ([xAI Collections](https://docs.grok.com/developers/tools/collections-search)).
+- [x] Streaming + `notifications/progress` (v0.2.0) — SSE deltas are consumed, the completed response is rendered.
+- [x] `grok_collections` RAG over xAI Collections (v0.2.0).
 - [ ] Remote MCP passthrough: let Grok call *your* MCP servers ([docs](https://docs.grok.com/developers/tools/remote-mcp)).
 
 ## 中文说明
 
-给 Claude Code / Cursor / Codex 这类编程 agent 接上 Grok 4.7 的实时联网能力：`web_search` 加
+给 Claude Code / Cursor / Codex 这类编程 agent 接上 Grok 4.7 的实时联网能力（0.2 起还支持查你自己的
+私有文档集合做 RAG，长搜索会推送进度而不是假死）：`web_search` 加
 `x_search`（X 平台的实时数据是别家模型没有的），单文件、零依赖。每次调用都会在回复末尾报出
 花费和 token 用量；同一个问题 15 分钟内重复问不会重复计费。
 
