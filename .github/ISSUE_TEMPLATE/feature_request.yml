@@ -1,0 +1,23 @@
+name: Feature request
+description: A tool, argument or protocol behaviour you are missing.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do
+      description: Describe the agent task, not the implementation you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would make it work
+      description: A tool signature, an argument, or a link to the xAI API surface involved.
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Constraints this repo keeps
+      options:
+        - label: It can be done with the standard library (no new dependencies)
+        - label: Failures can be reported as isError + a hint, not an exception

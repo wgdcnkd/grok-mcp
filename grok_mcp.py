@@ -17,6 +17,8 @@ Environment:
     GROK_TIMEOUT         seconds per HTTP call, default 180
     GROK_THINKING        low | medium | high  (default low)
     GROK_COLLECTION_IDS  comma-separated default collection ids for grok_collections
+    GROK_MCP_SERVERS     "label=url,label=url" remote MCP servers usable by grok_mcp_remote
+    GROK_MCP_SERVER_AUTH  optional Authorization token sent to those remote MCP servers
     GROK_MCP_STREAM      "0" -> disable SSE streaming + progress notifications
     GROK_MCP_MOCK        "1" -> never touch the network, return canned data
     GROK_MCP_NO_CACHE    "1" -> disable the local response cache
@@ -38,7 +40,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 SERVER_NAME = "grok-mcp"
 DEFAULT_MODEL = os.environ.get("GROK_MODEL", "grok-4.7")
@@ -142,12 +144,12 @@ class GrokError(RuntimeError):
 
 def _mock_response(payload: dict[str, Any]) -> dict[str, Any]:
     """Deterministic offline response so the server can be demoed/tested w/o a key."""
-    tools = [t.get("type") for t in payload.get("tools") or []]
+    tools = payload.get("tools") or []
     inp = payload.get("input")
     query = inp if isinstance(inp, str) else json.dumps(inp)[:400]
     text = (
         "MOCK RESPONSE\n"
-        f"tools={tools or 'none'} model={payload.get('model')}\n"
+        f"tools={json.dumps(tools) if tools else 'none'} model={payload.get('model')}\n"
         f"query: {query[:300]}"
     )
     annotations = [
@@ -526,6 +528,73 @@ def tool_grok_collections(args: dict[str, Any], progress: Any = None) -> str:
     return render(call_grok(payload, progress), "grok_collections")
 
 
+def _parse_servers() -> dict[str, str]:
+    """GROK_MCP_SERVERS="label=https://...,other=https://..." -> {label: url}."""
+    out: dict[str, str] = {}
+    for item in (os.environ.get("GROK_MCP_SERVERS") or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise GrokError("GROK_MCP_SERVERS must look like 'label=https://host/mcp,label2=...'")
+        label, url = item.split("=", 1)
+        out[label.strip()] = url.strip()
+    return out
+
+
+def _valid_mcp_url(url: str) -> str:
+    if url.startswith("http://localhost") or url.startswith("http://127.0.0.1"):
+        return url
+    if not url.startswith("https://"):
+        raise GrokError(
+            f"`server` must be an https:// MCP endpoint (got {url!r})",
+            "xAI only connects to Streamable-HTTP and SSE MCP servers over https.",
+        )
+    return url
+
+
+def tool_grok_mcp_remote(args: dict[str, Any], progress: Any = None) -> str:
+    prompt = (args.get("prompt") or "").strip()
+    if not prompt:
+        raise GrokError("`prompt` is required")
+    if len(prompt) > MAX_QUERY_CHARS:
+        raise GrokError(f"`prompt` is too long ({len(prompt)} chars, max {MAX_QUERY_CHARS})")
+
+    server = (args.get("server") or "").strip()
+    if not server:
+        raise GrokError("`server` is required", "Pass a label from GROK_MCP_SERVERS, or an https:// MCP URL.")
+
+    servers = _parse_servers()
+    if server in servers:
+        url, label = servers[server], server
+    else:
+        url = _valid_mcp_url(server)
+        label = (args.get("server_label") or url.split("//", 1)[-1].split("/", 1)[0]).strip()
+    # xAI prefixes remote tool names with the label, so keep it to [A-Za-z0-9_].
+    label = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in label)
+    if not label or not label[0].isalpha():
+        label = "srv_" + label
+    if not label:
+        label = "remote"
+
+    tool_cfg: dict[str, Any] = {"type": "mcp", "server_url": url, "server_label": label}
+    allowed = _as_list(args.get("allowed_tools"), 50, "allowed_tools")
+    if allowed:
+        tool_cfg["allowed_tools"] = allowed
+    auth = (args.get("authorization") or os.environ.get("GROK_MCP_SERVER_AUTH") or "").strip()
+    if auth:
+        tool_cfg["authorization"] = auth
+
+    payload: dict[str, Any] = {
+        "model": DEFAULT_MODEL,
+        "input": [{"role": "user", "content": prompt}],
+        "tools": [tool_cfg],
+        "reasoning": {"effort": _thinking(args)},
+        "store": False,
+    }
+    return render(call_grok(payload, progress), "grok_mcp_remote")
+
+
 def tool_grok_doctor(_args: dict[str, Any], progress: Any = None) -> str:
     key = api_key()
     lines = [
@@ -538,6 +607,7 @@ def tool_grok_doctor(_args: dict[str, Any], progress: Any = None) -> str:
         f"cache:           {'enabled' if cache_enabled() else 'disabled'} ({cache_dir()}, ttl {cache_ttl()}s)",
         f"streaming:       {'off' if os.environ.get('GROK_MCP_STREAM') == '0' else 'on (SSE + progress)'}",
         f"collections:     {len([c for c in (os.environ.get('GROK_COLLECTION_IDS') or '').split(',') if c.strip()])} default id(s) in GROK_COLLECTION_IDS",
+        f"remote mcp:      {len(_parse_servers())} server(s) in GROK_MCP_SERVERS",
         f"mock mode:       {'ON' if os.environ.get('GROK_MCP_MOCK') == '1' else 'off'}",
         f"python:          {sys.version.split()[0]}",
     ]
@@ -656,6 +726,45 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "grok_mcp_remote",
+        "description": (
+            "Let Grok call tools on a remote MCP server (Streamable HTTP or SSE) that you own. "
+            "xAI connects to the server itself and Grok decides which of its tools to call, then "
+            "answers with the result. Use this to bridge a private or specialised MCP server into a "
+            "Grok conversation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "What you want done, in natural language."},
+                "server": {
+                    "type": "string",
+                    "description": "A label from GROK_MCP_SERVERS, or an https:// URL of an MCP endpoint.",
+                },
+                "server_label": {
+                    "type": "string",
+                    "description": "Label used to prefix the remote tool names; derived from the URL by default.",
+                },
+                "allowed_tools": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Restrict Grok to these remote tool names (default: all).",
+                },
+                "authorization": {
+                    "type": "string",
+                    "description": "Token sent as 'Authorization: Bearer ...' to the MCP server. Prefer GROK_MCP_SERVER_AUTH.",
+                },
+                "thinking": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"],
+                    "description": "Reasoning effort. Default 'low'.",
+                },
+            },
+            "required": ["prompt", "server"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "grok_doctor",
         "description": "Report this server's configuration (model, key presence, cache, mock mode). Useful when a call fails.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -666,6 +775,7 @@ TOOL_FUNCS = {
     "grok_search": tool_grok_search,
     "grok_ask": tool_grok_ask,
     "grok_collections": tool_grok_collections,
+    "grok_mcp_remote": tool_grok_mcp_remote,
     "grok_doctor": tool_grok_doctor,
 }
 

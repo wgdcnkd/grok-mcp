@@ -1,0 +1,31 @@
+name: Bug report
+description: Something broke, or the server misbehaved in your MCP client.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Include the tool call arguments and the text your client showed.
+      placeholder: |
+        grok_search({"query": "...", "sources": ["x"]})
+        -> isError: false, but the reply ended with "0 sources"
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP client
+      placeholder: Claude Code 2.x / Cursor 1.x / own script
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `python3 grok_mcp.py --doctor`
+      description: It masks your key; please paste it as-is.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: stderr from the server
+      description: Run with `GROK_MCP_QUIET=0` (the default) and paste the `[grok-mcp]` lines.
+      render: text

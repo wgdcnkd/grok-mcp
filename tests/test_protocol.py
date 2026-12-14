@@ -102,7 +102,7 @@ class TestProtocol(unittest.TestCase):
     def test_tools_list(self):
         tools = self.s.request("tools/list")["result"]["tools"]
         names = {t["name"] for t in tools}
-        self.assertEqual(names, {"grok_search", "grok_ask", "grok_collections", "grok_doctor"})
+        self.assertEqual(names, {"grok_search", "grok_ask", "grok_collections", "grok_mcp_remote", "grok_doctor"})
         for tool in tools:
             self.assertIn("description", tool)
             schema = tool["inputSchema"]
@@ -224,12 +224,38 @@ class TestProtocol(unittest.TestCase):
         }, collect=notes)
         self.assertEqual([n for n in notes if n.get("method") == "notifications/progress"], [])
 
+    def test_mcp_remote_url(self):
+        resp = self.s.request("tools/call", {
+            "name": "grok_mcp_remote",
+            "arguments": {"prompt": "what is deepwiki", "server": "https://mcp.deepwiki.com/mcp",
+                          "allowed_tools": ["read_wiki_structure"]},
+        })
+        text = resp["result"]["content"][0]["text"]
+        self.assertIn("mcp", text)
+        self.assertIn('"server_label": "mcp_deepwiki_com"', text)  # label derived from host, sanitised
+        self.assertIn("grok_mcp_remote ·", text)
+
+    def test_mcp_remote_rejects_non_https(self):
+        resp = self.s.request("tools/call", {
+            "name": "grok_mcp_remote",
+            "arguments": {"prompt": "x", "server": "ftp://example.com/mcp"},
+        })
+        self.assertTrue(resp["result"]["isError"])
+        self.assertIn("https://", resp["result"]["content"][0]["text"])
+
+    def test_mcp_remote_requires_server(self):
+        resp = self.s.request("tools/call", {
+            "name": "grok_mcp_remote", "arguments": {"prompt": "x"},
+        })
+        self.assertTrue(resp["result"]["isError"])
+
     def test_doctor(self):
         text = self.s.request("tools/call", {"name": "grok_doctor", "arguments": {}})["result"]["content"][0]["text"]
         self.assertIn("grok-mcp v", text)
         self.assertIn("mock mode:       ON", text)
         self.assertIn("streaming:", text)
         self.assertIn("collections:", text)
+        self.assertIn("remote mcp:", text)
 
 
 class TestCache(unittest.TestCase):

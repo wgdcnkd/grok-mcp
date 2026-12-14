@@ -77,6 +77,7 @@ stdin/stdout. Protocol version `2025-06-18` is negotiated from the client's `ini
 |---|---|---|
 | `grok_search` | Grok 4.7 + `web_search` + `x_search` | Anything after the agent's cutoff: releases, incidents, prices, community reaction |
 | `grok_collections` | Grok 4.7 + `file_search` over your xAI Collections | Answers that live in private documents: contracts, reports, internal docs (RAG) |
+| `grok_mcp_remote` | Grok 4.7 + a remote MCP server you own (`type: "mcp"`) | Bridge a private MCP server into the conversation; xAI connects, Grok picks the tools |
 | `grok_ask` | Grok 4.7, no tools | Reasoning, code review, writing, a second opinion from another model family — cheaper |
 | `grok_doctor` | Config diagnostics | A call failed and you want to know why |
 
@@ -104,6 +105,21 @@ stdin/stdout. Protocol version `2025-06-18` is negotiated from the client's `ini
 Create and fill a collection at [console.x.ai](https://console.x.ai) → Collections, then copy its id.
 Answers come back with per-document citations.
 
+`grok_mcp_remote` arguments:
+
+| Argument | Type | Notes |
+|---|---|---|
+| `prompt` | string (**required**) | What you want done |
+| `server` | string (**required**) | A label from `GROK_MCP_SERVERS`, or an `https://` MCP endpoint |
+| `server_label` | string | Tool-name prefix; derived from the host by default (sanitised to `[A-Za-z0-9_]`) |
+| `allowed_tools` | string[] | Restrict Grok to these remote tool names |
+| `authorization` | string | Sent as `Authorization: Bearer …` to the MCP server. Prefer `GROK_MCP_SERVER_AUTH` |
+
+```bash
+export GROK_MCP_SERVERS="deepwiki=https://mcp.deepwiki.com/mcp"
+export GROK_MCP_SERVER_AUTH="..."      # optional, sent to every configured server
+```
+
 ## Configuration
 
 | Env var | Default | Meaning |
@@ -114,6 +130,8 @@ Answers come back with per-document citations.
 | `GROK_TIMEOUT` | `180` | Seconds per HTTP request |
 | `GROK_THINKING` | `low` | Default reasoning effort |
 | `GROK_COLLECTION_IDS` | — | Comma-separated default collections for `grok_collections` |
+| `GROK_MCP_SERVERS` | — | `label=https://host/mcp,label2=...` remote MCP servers for `grok_mcp_remote` |
+| `GROK_MCP_SERVER_AUTH` | — | `Authorization` token for those remote MCP servers |
 | `GROK_MCP_STREAM` | — | `0` = disable SSE streaming and progress notifications |
 | `GROK_MCP_MOCK` | — | `1` = never touch the network |
 | `GROK_MCP_NO_CACHE` | — | `1` = disable the response cache |
@@ -139,6 +157,9 @@ Typical call in the wild: **$0.002–$0.01**.
 - **Tool errors are results, not crashes**: a bad argument returns `isError: true` with a hint, so
   the agent can self-correct instead of losing the whole session.
 - **Retries** with backoff on 429/5xx, honouring the server's error text.
+- **Bidirectional MCP.** `grok_mcp_remote` hands xAI a `type: "mcp"` tool pointing at someone else's
+  server, so Grok becomes an MCP *client* too. xAI notes `require_approval` is not supported, so the
+  server is trusted by URL — which is why the label is sanitised before it becomes a tool prefix.
 - **Progress, not a spinner.** MCP lets a tool call report progress through a `progressToken` the
   client passes in `_meta`. We stream the Responses API, translate SSE deltas into throttled
   `notifications/progress` frames (max 2/s), and fall back to a plain request if the proxy in front
@@ -149,14 +170,14 @@ Typical call in the wild: **$0.002–$0.01**.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v   # 20 tests, no API key needed
+python3 -m unittest discover -s tests -v   # 23 tests, no API key needed
 ```
 
 Covers the handshake, tool schemas, argument validation (bad dates, 21 handles, conflicting handle
 filters, missing collection ids), citation + cost rendering, unknown tools/methods, parse errors, the
 cache path, and — most importantly — a real end-to-end SSE test: a fake `/v1/responses` server streams
 deltas, and the suite asserts that both the rendered answer and the `notifications/progress` frames
-come out the other end.
+come out the other end. Everything else is exercised in mock mode.
 
 ## Limitations / roadmap
 
@@ -164,7 +185,7 @@ come out the other end.
       date windows the window is also stated in the prompt.
 - [x] Streaming + `notifications/progress` (v0.2.0) — SSE deltas are consumed, the completed response is rendered.
 - [x] `grok_collections` RAG over xAI Collections (v0.2.0).
-- [ ] Remote MCP passthrough: let Grok call *your* MCP servers ([docs](https://docs.grok.com/developers/tools/remote-mcp)).
+- [x] Remote MCP passthrough: Grok calls *your* MCP servers (v0.3.0, [docs](https://docs.grok.com/developers/tools/remote-mcp)).
 
 ## 中文说明
 
